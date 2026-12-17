@@ -1,0 +1,15 @@
+{
+  "files": [
+    ".claude/settings.json",
+    ".claude/system-prompt.md",
+    ".claude/CLAUDE.md",
+    ".claude/keybindings.json",
+    ".claude/themes/orca.json",
+    ".claude/hooks/cbm-code-discovery-gate",
+    ".claude/hooks/cbm-session-reminder",
+    ".claude/hooks/cbm-subagent-reminder"
+  ],
+  "git_name": "hotamago",
+  "git_email": "24850901+hotamago@users.noreply.github.com",
+  "shell_alias": "alias claude='claude --system-prompt-file ~/.claude/system-prompt.md'"
+}

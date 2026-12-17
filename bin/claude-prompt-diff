@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""So ~/.claude/system-prompt.md với các mảnh prompt gốc của Claude Code.
+
+Nguồn mảnh gốc: repo Piebald-AI/claude-code-system-prompts (trích từ gói npm, cập nhật mỗi bản).
+Danh sách mảnh theo dõi: prompt-map.conf cạnh thư mục bin/.
+
+Báo cáo gồm:
+  1. mảnh nào upstream đã đổi từ lần duyệt trước, kèm diff;
+  2. các dòng "System Prompt:" trong CHANGELOG từ lần duyệt trước (mảnh mới, bị bỏ, đổi ý);
+  3. từng mảnh: câu nào của bản gốc hiện không có trong file của bạn.
+
+Xem xong, chạy lại với --ack để lấy bản upstream hiện tại làm mốc duyệt.
+Chỉ đọc file văn bản của upstream, không chạy gì từ repo đó.
+"""
+import argparse
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+UPSTREAM_URL = "https://github.com/Piebald-AI/claude-code-system-prompts.git"
+REPO = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "claude-sync"
+CACHE = STATE / "upstream"
+ACK = STATE / "prompt-ack.json"
+MAP = REPO / "prompt-map.conf"
+VAR = re.compile(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}")
+MAX_DIFF_LINES = 400
+
+
+def git(*args, cwd=CACHE):
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=300,
+                       encoding="utf-8", errors="replace",
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode:
+        raise SystemExit(f"git {' '.join(args)} lỗi: {r.stderr.strip()}")
+    return r.stdout
+
+
+def update_upstream():
+    if (CACHE / ".git").exists():
+        git("fetch", "-q", "origin", "main")
+        git("checkout", "-q", "--detach", "origin/main")
+    else:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", "--filter=blob:none", "--no-checkout", UPSTREAM_URL, str(CACHE), cwd=STATE)
+        git("checkout", "-q", "--detach", "origin/main")
+    head = git("rev-parse", "HEAD").strip()
+    m = re.search(r"as of \*\*\[Claude Code v([0-9.]+)\]", (CACHE / "README.md").read_text(encoding="utf-8"))
+    return head, (m.group(1) if m else "?")
+
+
+def body(path):
+    text = path.read_text(encoding="utf-8")
+    return text.split("-->", 1)[1] if text.lstrip().startswith("<!--") else text
+
+
+def cc_version(path):
+    m = re.search(r'ccVersion:\s*"([^"]+)"', path.read_text(encoding="utf-8"))
+    return m.group(1) if m else "?"
+
+
+def norm(s):
+    s = html.unescape(s)
+    s = re.sub(r"(?m)^\s*(?:[-*]|\d+\.)\s+", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def sentences(text):
+    out = []
+    for part in VAR.split(text):
+        for para in re.split(r"\n\s*\n", part):
+            for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z`\"'(#*])", norm(para)):
+                sent = sent.strip()
+                if len(sent.split()) >= 5:
+                    out.append(sent)
+    return out
+
+
+def changelog_lines(since_version):
+    """Dòng có 'System Prompt:' trong CHANGELOG, từ bản mới nhất tới trước bản since_version."""
+    lines, cur, out = (CACHE / "CHANGELOG.md").read_text(encoding="utf-8").splitlines(), None, []
+    for ln in lines:
+        m = re.match(r"^# \[([0-9.]+)\]", ln)
+        if m:
+            if since_version and m.group(1) == since_version:
+                break
+            if cur and not since_version:
+                break
+            cur = m.group(1)
+            continue
+        if cur and "System Prompt:" in ln:
+            out.append(f"[{cur}] {ln.strip()}")
+    return out
+
+
+def main():
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if stream:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--prompt", default=str(HOME / ".claude/system-prompt.md"))
+    ap.add_argument("--out", help="ghi báo cáo đầy đủ vào file, chỉ in một dòng tóm tắt")
+    ap.add_argument("--ack", action="store_true", help="lấy bản upstream hiện tại làm mốc duyệt")
+    args = ap.parse_args()
+
+    head, up_ver = update_upstream()
+    if args.ack:
+        ACK.write_text(json.dumps({"commit": head, "version": up_ver,
+                                   "at": datetime.now().isoformat(timespec="seconds")}), encoding="utf-8")
+        print(f"Đã lấy upstream {up_ver} ({head[:7]}) làm mốc duyệt.")
+        return 0
+
+    try:
+        ack = json.loads(ACK.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        ack = {}
+    user = norm(Path(args.prompt).read_text(encoding="utf-8"))
+    pieces = [ln.strip() for ln in MAP.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    out = [f"# So prompt {args.prompt} với upstream {up_ver} ({head[:7]})",
+           f"Mốc duyệt: {ack.get('version', 'chưa có')} {ack.get('commit', '')[:7]}", ""]
+
+    changed = []
+    out.append("## 1. Mảnh đã đổi từ mốc duyệt")
+    if ack.get("commit"):
+        for name in pieces:
+            rel = f"system-prompts/{name}"
+            d = git("diff", f"{ack['commit']}..HEAD", "--", rel)
+            if d.strip():
+                changed.append(name)
+                lines = d.splitlines()
+                out.append(f"### {name}")
+                out += lines[:MAX_DIFF_LINES] + (["… (cắt bớt)"] if len(lines) > MAX_DIFF_LINES else [])
+        if not changed:
+            out.append("Không mảnh nào đổi.")
+    else:
+        out.append("Chưa có mốc duyệt. Xem mục 3, sửa prompt nếu cần, rồi chạy: claude-prompt-diff --ack")
+    out.append("")
+
+    cl = changelog_lines(ack.get("version"))
+    out.append("## 2. CHANGELOG: dòng System Prompt " + ("từ mốc duyệt" if ack.get("version") else "của bản mới nhất"))
+    out += cl or ["Không có."]
+    out.append("")
+
+    out.append("## 3. Câu của bản gốc không có trong file của bạn")
+    missing_total = 0
+    for name in pieces:
+        path = CACHE / "system-prompts" / name
+        if not path.exists():
+            out.append(f"- {name}: KHÔNG CÒN ở upstream (bị bỏ hoặc đổi tên)")
+            missing_total += 1
+            continue
+        sents = sentences(body(path))
+        miss = [s for s in sents if s not in user]
+        missing_total += bool(miss)
+        state = "khớp" if not miss else f"thiếu {len(miss)}/{len(sents)} câu"
+        out.append(f"- {name} (ccVersion {cc_version(path)}): {state}")
+        for s in miss[:10]:
+            out.append("    · " + (s if len(s) <= 220 else s[:217] + "…"))
+        if len(miss) > 10:
+            out.append(f"    · … còn {len(miss) - 10} câu")
+
+    report = "\n".join(out) + "\n"
+    summary = (f"Upstream {up_ver}: {len(changed)} mảnh đổi từ mốc duyệt, {len(cl)} dòng CHANGELOG về System Prompt, "
+               f"{missing_total} mảnh lệch với file của bạn.")
+    if args.out:
+        Path(args.out).write_text(report, encoding="utf-8")
+        print(summary)
+    else:
+        print(report + "\n" + summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

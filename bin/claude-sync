@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""claude-sync: đồng bộ cấu hình Claude Code (~/.claude) giữa các máy qua repo git riêng, nhánh main.
+
+Lệnh:
+  install  cài lên máy này: lệnh trong ~/.local/bin, alias shell, timer 5 phút, triển khai cấu hình từ repo
+  pull     lượt timer: lưu thay đổi cục bộ thành commit, gộp main mới, triển khai ra ~/.claude
+  push     như pull rồi đẩy lên GitHub
+  status   xem trạng thái
+
+File chỉ ở máy này, không đồng bộ (thư mục ~/.config/claude-sync/):
+  settings.overlay.json  phần riêng của máy, trộn đè lên settings.json khi triển khai, gỡ ra khi lưu lên repo
+  block-patterns         biểu thức chính quy; file khớp thì không lưu lên repo
+  device                 tên máy ghi trong commit
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
+REPO = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "claude-sync"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "claude-sync"
+OVERLAY = CONF / "settings.overlay.json"
+BLOCK = CONF / "block-patterns"
+DEVICE = CONF / "device"
+DEPLOYED = STATE / "deployed"
+LOG = STATE / "sync.log"
+BACKUPS = HOME / ".claude/backups/claude-sync"
+PH = "__HOME__"
+HOME_STR = HOME.as_posix()
+TASK = "claude-sync"
+BRANCH = "main"
+SETTINGS = ".claude/settings.json"
+KEEP_BACKUPS = 30
+NOTIFY_EVERY = 6 * 3600
+SECRET_RES = [
+    r"gh[pousr]_[A-Za-z0-9]{30,}",
+    r"github_pat_[A-Za-z0-9_]{30,}",
+    r"glpat-[A-Za-z0-9_-]{20,}",
+    r"sk-[A-Za-z0-9_-]{30,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"xox[abpr]-[A-Za-z0-9-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+]
+QUIET = False
+
+
+# ---------- tiện ích ----------
+
+def read(path):
+    """Đọc UTF-8, xuống dòng kiểu Windows được đổi thành \\n."""
+    return path.read_text(encoding="utf-8")
+
+
+def write(path, text, mode="w"):
+    """Ghi UTF-8, luôn xuống dòng bằng \\n kể cả trên Windows."""
+    with path.open(mode, encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def run(cmd, **kw):
+    """subprocess.run, đọc UTF-8; trên Windows không bật cửa sổ console."""
+    if WINDOWS:
+        kw.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+    if kw.get("text"):
+        kw.setdefault("encoding", "utf-8")
+        kw.setdefault("errors", "replace")
+    return subprocess.run(cmd, **kw)
+
+
+def try_lock(f):
+    """Khoá độc quyền, không chờ. Trả về False khi lượt khác đang giữ khoá."""
+    try:
+        if WINDOWS:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def hide_home(text):
+    """Đường dẫn home → __HOME__. Trên Windows nhận cả C:/Users/x, C:\\Users\\x và dạng escape trong JSON."""
+    if not WINDOWS:
+        return text.replace(str(HOME), PH)
+    parts = [re.escape(x) for x in HOME_STR.split("/")]
+    return re.sub(r"(?:/|\\{1,2})".join(parts) + r"(?![\w.-])", lambda _: PH, text, flags=re.I)
+
+
+def cfg():
+    return json.loads(read(REPO / "sync.json"))
+
+
+def log(msg):
+    STATE.mkdir(parents=True, exist_ok=True)
+    if LOG.exists() and LOG.stat().st_size > 1_000_000:
+        write(LOG, "\n".join(read(LOG).splitlines()[-2000:]) + "\n")
+    write(LOG, f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n", "a")
+    if not QUIET and sys.stdout:
+        print(msg)
+
+
+def notify(msg):
+    """Ghi log và báo lên desktop; cùng một nội dung tối đa 6 giờ báo một lần."""
+    log("BÁO: " + msg)
+    mark = STATE / "last-notify.json"
+    try:
+        last = json.loads(read(mark))
+    except (OSError, ValueError):
+        last = {}
+    now = time.time()
+    last = {k: v for k, v in last.items() if now - v < NOTIFY_EVERY}
+    key = hashlib.sha1(msg.encode()).hexdigest()
+    if key in last:
+        return
+    last[key] = now
+    write(mark, json.dumps(last))
+    if shutil.which("notify-send"):
+        run(["notify-send", "claude-sync", msg], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def git(*args, check=True):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")}
+    r = run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
+                       timeout=180, env=env)
+    if check and r.returncode:
+        raise SystemExit(f"git {' '.join(args)} lỗi: {r.stderr.strip()}")
+    return r
+
+
+def has_ref(ref):
+    return git("rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
+
+
+def is_ancestor(a, b):
+    return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+def count(spec):
+    return int(git("rev-list", "--count", spec).stdout.strip() or 0)
+
+
+def device():
+    try:
+        name = read(DEVICE).strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    return "may-" + hashlib.sha1(socket.gethostname().encode()).hexdigest()[:6]
+
+
+# ---------- JSON ----------
+
+def dump_json(data):
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def merge(base, over):
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def leaf_paths(obj, prefix=()):
+    for k, v in obj.items():
+        if isinstance(v, dict) and v:
+            yield from leaf_paths(v, prefix + (k,))
+        else:
+            yield prefix + (k,)
+
+
+def get_path(obj, p):
+    for k in p:
+        if not isinstance(obj, dict) or k not in obj:
+            return None, False
+        obj = obj[k]
+    return obj, True
+
+
+def set_path(obj, p, val):
+    for k in p[:-1]:
+        obj = obj.setdefault(k, {})
+    obj[p[-1]] = val
+
+
+def del_path(obj, p):
+    """Xoá một khoá, rồi xoá luôn các khoá cha vừa thành rỗng."""
+    chain = []
+    for k in p[:-1]:
+        chain.append((obj, k))
+        obj = obj.get(k)
+        if not isinstance(obj, dict):
+            return
+    if p[-1] not in obj:
+        return
+    del obj[p[-1]]
+    for parent, k in reversed(chain):
+        if parent[k]:
+            break
+        del parent[k]
+
+
+def overlay():
+    try:
+        return json.loads(read(OVERLAY))
+    except FileNotFoundError:
+        return None
+
+
+def absorb_overlay(live):
+    """Phần riêng của máy bị sửa ngay trong settings.json thì chép giá trị mới về overlay."""
+    ov = overlay()
+    if not ov:
+        return
+    changed = False
+    for p in list(leaf_paths(ov)):
+        val, ok = get_path(live, p)
+        cur, _ = get_path(ov, p)
+        if not ok:
+            del_path(ov, p)
+            changed = True
+        elif val != cur:
+            set_path(ov, p, val)
+            changed = True
+    if changed:
+        write(OVERLAY, dump_json(ov))
+        log(f"cập nhật {OVERLAY} theo settings.json đang dùng")
+
+
+# ---------- đọc, ghi cấu hình ----------
+
+def live_state(rel):
+    """('missing', None) | ('bad', None) khi JSON đang ghi dở | ('ok', nội dung đã chuẩn hoá)."""
+    path = HOME / rel
+    try:
+        text = read(path)
+    except FileNotFoundError:
+        return "missing", None
+    if rel.endswith(".json"):
+        try:
+            text = dump_json(json.loads(text))
+        except ValueError:
+            return "bad", None
+    return "ok", text
+
+
+def render(rel):
+    """Nội dung repo → nội dung triển khai ra máy này."""
+    text = read(REPO / "home" / rel).replace(PH, HOME_STR)
+    if rel.endswith(".json"):
+        data = json.loads(text)
+        ov = overlay() if rel == SETTINGS else None
+        if ov:
+            merge(data, ov)
+        text = dump_json(data)
+    return text
+
+
+def capture(rel):
+    """Nội dung đang dùng trên máy → nội dung lưu vào repo."""
+    text = read(HOME / rel)
+    if rel.endswith(".json"):
+        data = json.loads(text)
+        ov = overlay() if rel == SETTINGS else None
+        if ov:
+            absorb_overlay(data)
+            ov = overlay() or {}
+            repo_file = REPO / "home" / rel
+            base = json.loads(read(repo_file)) if repo_file.exists() else {}
+            for p in leaf_paths(ov):
+                val, ok = get_path(base, p)
+                if ok:
+                    set_path(data, p, val)
+                else:
+                    del_path(data, p)
+        text = dump_json(data)
+    return hide_home(text)
+
+
+def snapshot(rel):
+    try:
+        return read(DEPLOYED / rel)
+    except FileNotFoundError:
+        return None
+
+
+def save_snapshot(rel, text):
+    dst = DEPLOYED / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    write(dst, text)
+
+
+def blocked(text):
+    pats = list(SECRET_RES)
+    if BLOCK.exists():
+        pats += [ln.strip() for ln in read(BLOCK).splitlines()
+                 if ln.strip() and not ln.lstrip().startswith("#")]
+    return [p for p in pats if re.search(p, text, re.I)]
+
+
+def prune_backups():
+    if not BACKUPS.exists():
+        return
+    dirs = sorted(d for d in BACKUPS.iterdir() if d.is_dir())
+    for d in dirs[:-KEEP_BACKUPS]:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def deploy(files, skip=()):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    wrote, backed = [], []
+    for rel in files:
+        src = REPO / "home" / rel
+        if rel in skip or not src.exists():
+            continue
+        text = render(rel)
+        st, live = live_state(rel)
+        if st == "bad":
+            log(f"{rel} đang ghi dở, để lượt sau")
+            continue
+        dst = HOME / rel
+        if st == "ok" and live == text:
+            save_snapshot(rel, text)
+            continue
+        if dst.exists():
+            b = BACKUPS / stamp / rel
+            b.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dst, b)
+            backed.append(rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if os.access(src, os.X_OK):
+            mode = 0o755
+        elif dst.exists():
+            mode = dst.stat().st_mode & 0o777
+        else:
+            mode = 0o644
+        tmp = dst.with_name(f".{dst.name}.claude-sync.tmp")
+        write(tmp, text)
+        os.chmod(tmp, mode)
+        try:
+            os.replace(tmp, dst)
+        except PermissionError:
+            tmp.unlink()
+            log(f"{rel} đang bị chương trình khác mở, để lượt sau")
+            continue
+        save_snapshot(rel, text)
+        wrote.append(rel)
+    if wrote:
+        log("đã triển khai: " + ", ".join(wrote))
+    if backed:
+        log(f"bản cũ lưu ở {BACKUPS / stamp}")
+        prune_backups()
+
+
+# ---------- đồng bộ ----------
+
+def sync(push=False):
+    files = cfg()["files"]
+    if git("status", "--porcelain").stdout.strip():
+        notify(f"Repo {REPO} có thay đổi chưa commit nên bỏ qua lượt này. Xem bằng: git -C {REPO} status")
+        return 1
+
+    # 1. Lưu thay đổi cục bộ thành commit (chưa đẩy).
+    changed, skip = [], set()
+    for rel in files:
+        st, live = live_state(rel)
+        if st == "bad":
+            skip.add(rel)
+            continue
+        if st == "missing":
+            continue
+        ref = snapshot(rel)
+        if ref is None and (REPO / "home" / rel).exists():
+            ref = render(rel)
+        if live != ref:
+            changed.append(rel)
+    saved = []
+    for rel in changed:
+        text = capture(rel)
+        hits = blocked(text)
+        if hits:
+            skip.add(rel)
+            notify(f"{rel} khớp mẫu chặn ({', '.join(hits)}) nên không lưu lên repo và không bị ghi đè. "
+                   f"Chuyển phần đó vào {OVERLAY} hoặc sửa file.")
+            continue
+        dst = REPO / "home" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        write(dst, text)
+        if os.access(HOME / rel, os.X_OK):
+            os.chmod(dst, 0o755)
+        saved.append(rel)
+    if git("status", "--porcelain", "--", "home").stdout.strip():
+        git("add", "-A", "--", "home")
+        git("commit", "-q", "-m", f"{device()}: {', '.join(saved)}")
+        log("đã lưu thay đổi cục bộ: " + ", ".join(saved))
+
+    # 2. Gộp main mới.
+    r = git("fetch", "-q", "origin", BRANCH, check=False)
+    if r.returncode:
+        log("fetch lỗi, có thể mất mạng: " + r.stderr.strip()[:200])
+    if has_ref("origin/" + BRANCH) and not is_ancestor("origin/" + BRANCH, "HEAD"):
+        if is_ancestor("HEAD", "origin/" + BRANCH):
+            git("merge", "-q", "--ff-only", "origin/" + BRANCH)
+        else:
+            m = git("merge", "-q", "--no-edit", "-m", f"{device()}: gộp main", "origin/" + BRANCH, check=False)
+            if m.returncode:
+                git("merge", "--abort", check=False)
+                notify(f"Xung đột khi gộp main mới với thay đổi ở máy này, chưa triển khai gì. "
+                       f"Sửa tay: cd {REPO} && git merge origin/{BRANCH}")
+                return 1
+        log("đã gộp main mới: " + git("log", "-1", "--format=%h %s").stdout.strip())
+
+    # 3. Triển khai ra ~/.claude.
+    deploy(files, skip)
+
+    # 4. Đẩy lên GitHub.
+    ahead = count(f"origin/{BRANCH}..HEAD") if has_ref("origin/" + BRANCH) else count("HEAD")
+    if ahead and push:
+        hits = sorted({h for f in git("ls-files").stdout.split() for h in blocked(read(REPO / f))})
+        if hits:
+            notify("Repo khớp mẫu chặn (" + ", ".join(hits) + "), không đẩy.")
+            return 1
+        r = git("push", "-q", "origin", "HEAD:" + BRANCH, check=False)
+        if r.returncode:
+            notify("Đẩy lên GitHub lỗi: " + r.stderr.strip()[:200])
+            return 1
+        log(f"đã đẩy {ahead} commit lên GitHub")
+    elif ahead:
+        notify(f"Máy này có {ahead} commit cấu hình chưa đẩy. Chạy: claude-sync push")
+
+    prompt_check()
+    return 0
+
+
+def prompt_check():
+    """Claude Code lên bản mới thì chạy claude-prompt-diff một lần và báo."""
+    exe = shutil.which("claude") or str(HOME / ".local/bin/claude")
+    try:
+        out = run([exe, "--version"], capture_output=True, text=True, timeout=30).stdout
+        ver = out.split()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return
+    mark = STATE / "prompt-check.json"
+    try:
+        st = json.loads(read(mark))
+    except (OSError, ValueError):
+        st = {}
+    if st.get("version") == ver or time.time() - st.get("tried", 0) < 3600:
+        return
+    st["tried"] = time.time()
+    write(mark, json.dumps(st))
+    report = STATE / f"prompt-diff-{ver}.txt"
+    r = run([sys.executable, str(REPO / "bin/claude-prompt-diff"), "--out", str(report)],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode:
+        log("claude-prompt-diff lỗi: " + (r.stderr or r.stdout).strip()[:300])
+        return
+    st["version"] = ver
+    write(mark, json.dumps(st))
+    notify(f"Claude Code bản {ver}. {r.stdout.strip()} Báo cáo: {report}")
+
+
+# ---------- cài đặt, trạng thái ----------
+
+SERVICE = """[Unit]
+Description=claude-sync: dong bo cau hinh Claude Code
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/claude-sync pull --quiet
+TimeoutStartSec=900
+Nice=10
+"""
+
+TIMER = """[Unit]
+Description=claude-sync moi 5 phut
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install_task():
+    """Windows: tác vụ Task Scheduler chạy dưới quyền người dùng, 5 phút một lần, không hiện cửa sổ."""
+    q = lambda x: "'" + str(x).replace("'", "''") + "'"
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = pyw if pyw.exists() else sys.executable
+    arg = f'"{REPO / "bin" / "claude-sync"}" pull --quiet'
+    script = "; ".join([
+        "$ErrorActionPreference = 'Stop'",
+        f"$a = New-ScheduledTaskAction -Execute {q(exe)} -Argument {q(arg)}",
+        "$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) "
+        "-RepetitionInterval (New-TimeSpan -Minutes 5)",
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15)",
+        f"Register-ScheduledTask -TaskName {q(TASK)} -Action $a -Trigger $t -Settings $s -Force | Out-Null",
+    ])
+    r = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True)
+    if r.returncode:
+        log("tạo tác vụ Task Scheduler lỗi: " + r.stderr.strip()[:300])
+    else:
+        log(f"tác vụ Task Scheduler {TASK} đã bật (5 phút một lần)")
+
+
+def install_shims(bindir):
+    """Windows: file .cmd thay cho symlink, vì tạo symlink cần quyền riêng."""
+    for name in ("claude-sync", "claude-prompt-diff"):
+        shim = bindir / f"{name}.cmd"
+        script = REPO / "bin" / name
+        if shim.exists() and name not in read(shim):
+            log(f"{shim} đã có và không phải của claude-sync, giữ nguyên")
+            continue
+        with shim.open("w", encoding="utf-8", newline="\r\n") as f:
+            f.write(f'@echo off\n"{sys.executable}" "{script}" %*\n')
+
+
+def install_timer():
+    if WINDOWS:
+        install_task()
+        return
+    bin_path = HOME / ".local/bin/claude-sync"
+    if shutil.which("systemctl") and run(
+            ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0:
+        unit_dir = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "systemd/user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        write(unit_dir / "claude-sync.service", SERVICE)
+        write(unit_dir / "claude-sync.timer", TIMER)
+        run(["systemctl", "--user", "daemon-reload"], check=True)
+        run(["systemctl", "--user", "enable", "--now", "claude-sync.timer"], check=True,
+                       capture_output=True)
+        log("timer systemd claude-sync.timer đã bật (5 phút một lần)")
+    elif shutil.which("crontab"):
+        cur = run(["crontab", "-l"], capture_output=True, text=True).stdout
+        line = f"*/5 * * * * {bin_path} pull --quiet"
+        if line not in cur:
+            run(["crontab", "-"], input=cur.rstrip("\n") + ("\n" if cur.strip() else "") + line + "\n",
+                           text=True, check=True)
+        log("đã thêm dòng crontab 5 phút một lần")
+    else:
+        log(f"Không có systemd hay cron: tự đặt lịch chạy '{bin_path} pull --quiet'")
+
+
+def install_links(bindir, alias):
+    """Linux: symlink lệnh và alias trong file rc của shell đang dùng."""
+    for name in ("claude-sync", "claude-prompt-diff"):
+        link = bindir / name
+        if link.is_symlink() or not link.exists():
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(REPO / "bin" / name)
+        else:
+            log(f"{link} đã có và không phải symlink, giữ nguyên")
+    rc = HOME / (".zshrc" if os.environ.get("SHELL", "").endswith("zsh") else ".bashrc")
+    text = read(rc) if rc.exists() else ""
+    if alias in text:
+        pass
+    elif re.search(r"^\s*alias claude=", text, re.M):
+        log(f"{rc} đã có alias claude khác, giữ nguyên")
+    else:
+        with rc.open("a", encoding="utf-8") as f:
+            f.write(f"\n# claude-sync\n{alias}\n")
+        log(f"đã thêm alias claude vào {rc}")
+
+
+def install(args):
+    c = cfg()
+    git("config", "user.name", c["git_name"])
+    git("config", "user.email", c["git_email"])
+    CONF.mkdir(parents=True, exist_ok=True)
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not BLOCK.exists():
+        write(BLOCK, "# Mỗi dòng một biểu thức chính quy, không phân biệt hoa thường.\n"
+                         "# File cấu hình khớp thì không được lưu lên repo. File này chỉ ở máy này.\n")
+    if args.device:
+        write(DEVICE, args.device.strip() + "\n")
+    bindir = HOME / ".local/bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    if WINDOWS:
+        install_shims(bindir)
+        log("Windows: thêm hàm claude vào $PROFILE theo README nếu chưa có")
+    else:
+        install_links(bindir, c["shell_alias"])
+    deploy(c["files"])
+    if not args.no_timer:
+        install_timer()
+    log("cài xong. Xem trạng thái: claude-sync status")
+
+
+def status():
+    has = has_ref("origin/" + BRANCH)
+    print(f"repo:   {REPO}")
+    print(f"máy:    {device()}")
+    print("HEAD:   " + git("log", "-1", "--format=%h %ci %s").stdout.strip())
+    if has:
+        print("origin: " + git("log", "-1", "--format=%h %ci %s", "origin/" + BRANCH).stdout.strip())
+        print(f"chưa đẩy {count(f'origin/{BRANCH}..HEAD')} commit, chưa gộp {count(f'HEAD..origin/{BRANCH}')} commit")
+    for rel in cfg()["files"]:
+        st, live = live_state(rel)
+        ref = snapshot(rel)
+        mark = "thiếu" if st == "missing" else "ghi dở" if st == "bad" else "đã sửa cục bộ" if live != ref else "khớp"
+        print(f"  {mark:14} ~/{rel}")
+    if LOG.exists():
+        print("log gần nhất:")
+        for ln in read(LOG).splitlines()[-5:]:
+            print("  " + ln)
+    return 0
+
+
+def main():
+    global QUIET
+    if WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            if stream:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_install = sub.add_parser("install")
+    p_install.add_argument("--device", help="tên máy ghi trong commit (mặc định: mã băm tên máy)")
+    p_install.add_argument("--no-timer", action="store_true")
+    for name in ("pull", "push"):
+        sub.add_parser(name).add_argument("--quiet", action="store_true")
+    sub.add_parser("status")
+    args = ap.parse_args()
+    QUIET = getattr(args, "quiet", False)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("w") as lock:
+        if not try_lock(lock):
+            log("lượt khác đang chạy, bỏ qua")
+            return 0
+        if args.cmd == "install":
+            install(args)
+            return 0
+        if args.cmd == "status":
+            return status()
+        return sync(push=args.cmd == "push")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
